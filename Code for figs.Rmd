@@ -169,13 +169,175 @@ save_fig <- function(p, name, width = w_double, height = 150) {
 
 ```{r}
 # =============================================================================
-# FIGURE 1  Pseudo-intervention design, fully factorial method specifications,
+# Fig 1  Pseudo-intervention-based evaluation of counterfactual methods
+# (sized and styled for Nature-family journals, e.g. Nature Sustainability)
+#
+# Output: vector PDF + 600 dpi PNG written to `out_dir`.
+# Packages: ggplot2, sf, dplyr, tibble, patchwork, scales  (ragg optional)
+#
+# Colour-blind-safe (Okabe-Ito) palette; colour is never the only cue (shapes,
+# hatching and position carry the same information).
+# The estimates in panel c are SIMULATED placeholders: replace `pseudo_est`
+# with your real pseudo-intervention estimates where indicated.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(sf)
+  library(dplyr)
+  library(tibble)
+  library(patchwork)
+})
+
+# ---- 0. Global settings ------------------------------------------------------
+if (!exists("font_family")) font_family <- "Arial"   # or "Helvetica"
+if (!exists("out_dir"))     out_dir     <- "figures"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+w_double <- 183          # mm, Nature double-column width (single = 89 mm)
+base_pt  <- 7            # Nature: 5-7 pt text
+pt2mm    <- function(pt) pt / .pt   # geom_text() sizes are in mm
+
+# Shared colour-blind-safe palette (Okabe-Ito): each colour has ONE meaning
+pal <- c(
+  intervention   = "#D55E00",  # vermillion: focal / intervention area, observed outcome
+  protected      = "#009E73",  # bluish green: protected areas (PAs)
+  unprotected    = "#0072B2",  # blue: unprotected land (= its counterfactual, same colour)
+  counterfactual = "#0072B2",  # blue: counterfactual / matched control (= Matching, panel c)
+  synthetic      = "#E69F00",  # orange: synthetic control (panel c)
+  buffer         = "#CC79A7"   # reddish purple: buffers
+)
+
+tint <- function(col, a) scales::alpha(col, a)
+lighten <- function(col, k = 0.25) {   # solid mix with white
+  m <- grDevices::col2rgb(col)
+  grDevices::rgb(m[1] * k + 255 * (1 - k), m[2] * k + 255 * (1 - k),
+                 m[3] * k + 255 * (1 - k), maxColorValue = 255)
+}
+
+# Theme for ordinary axes (arrow-tipped axes, no ticks, as in the sketches)
+theme_fig <- function() {
+  theme_classic(base_size = base_pt, base_family = font_family) +
+    theme(
+      axis.line   = element_line(linewidth = 0.35, colour = "black",
+                                 arrow = grid::arrow(length = grid::unit(1.6, "mm"),
+                                                     type = "closed")),
+      axis.ticks  = element_blank(),
+      axis.text   = element_text(colour = "black", size = 6.5),
+      axis.title  = element_text(size = base_pt),
+      plot.tag    = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+      plot.tag.position = "topleft",
+      plot.margin = margin(1, 4, 2, 1, "mm"),
+      legend.position = "none"
+    )
+}
+# Theme for free-drawn canvases (maps, tables, legends)
+theme_canvas <- function() {
+  theme_void(base_size = base_pt, base_family = font_family) +
+    theme(
+      plot.tag    = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+      plot.tag.position = "topleft",
+      plot.margin = margin(1, 4, 2, 1, "mm"),
+      legend.position = "none"
+    )
+}
+
+# ---- Helpers -----------------------------------------------------------------
+mk_poly <- function(xy) {                       # closed polygon from a matrix
+  xy <- as.matrix(xy)
+  st_sfc(st_polygon(list(rbind(xy, xy[1, ]))))
+}
+
+blob <- function(xy, n = 160) {                 # smooth closed shape through points
+  xy <- as.matrix(xy); k <- nrow(xy); t <- seq_len(k + 1)
+  sx <- stats::spline(t, c(xy[, 1], xy[1, 1]), n = n, method = "periodic")
+  sy <- stats::spline(t, c(xy[, 2], xy[1, 2]), n = n, method = "periodic")
+  ring <- cbind(sx$y, sy$y); ring[nrow(ring), ] <- ring[1, ]
+  st_make_valid(st_sfc(st_polygon(list(ring))))
+}
+
+blob_ellipse <- function(cx, cy, rx, ry, rot = 0, wobble = 0.15, k = 9, seed = 1) {
+  th <- seq(0, 2 * pi, length.out = k + 1)[-(k + 1)]
+  r  <- 1 + wobble * sin(seed * 12.9898 + seq_len(k) * 78.233)  # deterministic wobble
+  x  <- rx * r * cos(th); y <- ry * r * sin(th)
+  blob(cbind(cx + x * cos(rot) - y * sin(rot), cy + x * sin(rot) + y * cos(rot)))
+}
+
+# Natural-looking irregular patch: radius perturbed by many harmonics
+# (low harmonics = lobes and bays, high harmonics = ragged edge). Deterministic.
+rough_blob <- function(cx, cy, rx, ry, rot = 0, seed = 1, rough = 0.3, n = 400, k_max = 22) {
+  th  <- seq(0, 2 * pi, length.out = n + 1)[-(n + 1)]
+  k   <- 2:k_max
+  amp <- rough / k^1.15
+  ph  <- (sin(seed * 7.31 + k * 12.9898) * 43758.5453) %% (2 * pi)
+  r   <- 1 + vapply(th, function(t) sum(amp * sin(k * t + ph)), numeric(1))
+  x   <- rx * r * cos(th); y <- ry * r * sin(th)
+  xy  <- cbind(cx + x * cos(rot) - y * sin(rot), cy + x * sin(rot) + y * cos(rot))
+  st_make_valid(st_sfc(st_polygon(list(rbind(xy, xy[1, ])))))
+}
+
+# Hatch lines clipped to a polygon (sf-only replacement for ggpattern)
+hatch <- function(geom, spacing = 2, angle = 45) {
+  geom <- st_union(st_geometry(geom))
+  bb <- st_bbox(geom)
+  cx <- mean(bb[c("xmin", "xmax")]); cy <- mean(bb[c("ymin", "ymax")])
+  r  <- sqrt((bb["xmax"] - bb["xmin"])^2 + (bb["ymax"] - bb["ymin"])^2) / 2 + spacing
+  offs <- seq(-r, r, by = spacing)
+  ln <- lapply(offs, function(o) st_linestring(rbind(c(-r, o), c(r, o))))
+  a  <- -angle * pi / 180
+  R  <- matrix(c(cos(a), sin(a), -sin(a), cos(a)), 2, 2)
+  g  <- st_sfc(ln) * R + c(cx, cy)
+  out <- suppressWarnings(st_intersection(g, geom))
+  out <- out[!st_is_empty(out)]
+  out[st_geometry_type(out) %in% c("LINESTRING", "MULTILINESTRING")]   # drop stray points
+}
+
+# Hatch segments for axis-aligned rectangles (free-aspect canvases, Fig 3).
+# `df` needs xmin/xmax/ymin/ymax, `acc` (class) and `ang` (hatch angle per row).
+rect_hatch_df <- function(df, spacing = 0.16) {
+  bind_rows(lapply(seq_len(nrow(df)), function(i) {
+    p  <- mk_poly(rbind(c(df$xmin[i], df$ymin[i]), c(df$xmax[i], df$ymin[i]),
+                        c(df$xmax[i], df$ymax[i]), c(df$xmin[i], df$ymax[i])))
+    cc <- as.data.frame(st_coordinates(st_cast(hatch(p, spacing, df$ang[i]), "LINESTRING")))
+    cc %>% group_by(L1) %>%
+      summarise(x = first(X), y = first(Y), xend = last(X), yend = last(Y), .groups = "drop") %>%
+      mutate(acc = df$acc[i]) %>% select(-L1)
+  }))
+}
+
+# Small legend strip: one row per item (x, y, label, point style)
+legend_panel <- function(items, xlim, ylim, dx = 0.04) {
+  ggplot(items) +
+    geom_point(aes(x, y, shape = shape, fill = fill, colour = colour, size = size),
+               stroke = 0.4) +
+    geom_text(aes(x + dx, y, label = label), hjust = 0, size = pt2mm(6.5),
+              family = font_family) +
+    scale_shape_identity() + scale_fill_identity() +
+    scale_colour_identity() + scale_size_identity() +
+    coord_cartesian(xlim = xlim, ylim = ylim, expand = FALSE, clip = "off") +
+    theme_void(base_family = font_family) +
+    theme(plot.margin = margin(0, 4, 0, 4, "mm"))
+}
+
+save_fig <- function(p, name, width = w_double, height = 150) {
+  ggsave(file.path(out_dir, paste0(name, ".pdf")), p, width = width, height = height,
+         units = "mm", bg = "white", device = grDevices::cairo_pdf)
+  ggsave(file.path(out_dir, paste0(name, ".png")), p, width = width, height = height,
+         units = "mm", dpi = 600, bg = "white",
+         device = if (requireNamespace("ragg", quietly = TRUE)) ragg::agg_png else "png")
+  invisible(p)
+}
+
+
+# =============================================================================
+# FIGURE 1  Pseudo-intervention design, factorial method specifications,
 #           spread of estimated effects
 # =============================================================================
 
-core_covars     <- "…"            # <- e.g. "slope, elevation, ..."
-tailored_covars <- "HDI, land tenure"
-core_pool       <- "I"                 # pools are labelled with roman numerals: I-IV
+# Covariates (drivers of deforestation, after the meta-analysis of Busch & Ferretti-Gallon 2017)
+core_covars     <- "elevation, slope, distance to roads, distance to cities, population density"
+tailored_covars <- "HDI (Human Development Index), land tenure"
+core_pool       <- "I"                  # candidate pools are labelled with roman numerals I-IV
 
 # ---- 1a  Landscape with candidate pools I-IV and pseudo-interventions --------
 sq1 <- mk_poly(rbind(c(0, 0), c(100, 0), c(100, 100), c(0, 100)))
@@ -192,7 +354,11 @@ P4_full <- mk_poly(rbind(c(0, 32), c(13, 33), c(22, 38), c(26.5, 44), c(40, 40),
 P2 <- st_make_valid(st_difference(st_make_valid(P2_full), P1))
 P4 <- st_make_valid(st_difference(st_make_valid(P4_full), P1))
 P3 <- st_make_valid(st_difference(st_difference(st_difference(sq1, P1), P2), P4))
-pools <- st_sf(pool = c("I", "II", "III", "IV"), geometry = c(P1, P2, P3, P4))
+pools <- st_sf(pool = c("I", "II", "III", "IV"), geometry = c(P1, P2, P3, P4)) %>%
+  mutate(role = case_when(pool == core_pool ~ "core", pool == "IV" ~ "poor", TRUE ~ "added"))
+
+# pool IV is the poorly matched pool: cross-hatched
+poor_hatch <- st_sf(geometry = c(hatch(P4, 3.2, 45), hatch(P4, 3.2, -45)))
 
 pseudo <- tribble(
   ~pool, ~x,   ~y,
@@ -207,8 +373,9 @@ buffer_r <- 5
 buffers  <- st_buffer(rbind(pseudo[, "geometry"], focal[, "geometry"]), buffer_r)
 
 p_map <- ggplot() +
-  geom_sf(data = pools, aes(fill = pool == core_pool), colour = "grey30", linewidth = 0.3) +
-  scale_fill_manual(values = c(`TRUE` = "grey84", `FALSE` = "grey96"), guide = "none") +
+  geom_sf(data = pools, aes(fill = role), colour = "grey30", linewidth = 0.3) +
+  scale_fill_manual(values = c(core = "grey80", added = "grey95", poor = "grey95"), guide = "none") +
+  geom_sf(data = poor_hatch, colour = "grey55", linewidth = 0.2) +
   geom_sf(data = buffers, fill = NA, colour = pal[["buffer"]], linewidth = 0.45) +
   geom_sf(data = pseudo, aes(shape = pool), fill = "white", colour = "grey15",
           size = 1.7, stroke = 0.35) +
@@ -222,99 +389,132 @@ p_map <- ggplot() +
   coord_sf(xlim = c(0, 100), ylim = c(0, 100), expand = FALSE) +
   labs(tag = "a") + theme_canvas()
 
-p_leg1 <- legend_panel(
-  tibble(x = c(0.00, 0.56, 0.00, 0.80), y = c(2, 2, 1, 1),
-         label = c("Focal intervention", paste0("Core pool (", core_pool, ")"),
-                   "Pseudo-intervention (shape = pool)", "Buffer"),
-         shape = c(21, 22, 21, 1),
-         fill  = c(pal[["intervention"]], "grey84", "white", "white"),
-         colour = c("white", "grey30", "grey15", pal[["buffer"]]),
-         size = c(2.6, 3, 2.4, 3.4)),
-  xlim = c(0, 1), ylim = c(0.5, 2.5))
+# Legend (two columns): markers on the left, pool shading on the right
+leg_pts <- tibble(x = c(0.00, 0.00, 0.00, 0.46, 0.46, 0.46), y = c(3, 2, 1, 3, 2, 1),
+                  label = c("Focal intervention", "Pseudo-intervention", "Buffer",
+                            paste0("Core pool (", core_pool, ")"), "Added pool (II, III)",
+                            "Poorly matched pool (IV)"),
+                  shape = c(21, 21, 1, 22, 22, 7),
+                  fill  = c(pal[["intervention"]], "white", "white", "grey80", "grey95", "grey95"),
+                  colour = c("white", "grey15", pal[["buffer"]], "grey30", "grey30", "grey45"),
+                  size = c(2.6, 2.4, 3.4, 3, 3, 3))
+p_leg1 <- ggplot(leg_pts) +
+  geom_point(aes(x + 0.02, y, shape = shape, fill = fill, colour = colour, size = size), stroke = 0.4) +
+  geom_text(aes(x + 0.06, y, label = label), hjust = 0, size = pt2mm(6), family = font_family) +
+  scale_shape_identity() + scale_fill_identity() + scale_colour_identity() + scale_size_identity() +
+  coord_cartesian(xlim = c(0, 1), ylim = c(0.5, 3.5), expand = FALSE, clip = "off") +
+  theme_void(base_family = font_family) + theme(plot.margin = margin(0, 2, 0, 2, "mm"))
 
-# ---- 1b  Fully factorial method specifications --------------------------------
-# Every combination of algorithm x covariate set x candidate pool is run (2 x 2 x 2).
-specs <- expand.grid(pool = c("core", "extended"), covars = c("core", "tailored"),
-                     algo = c("Matching", "Synthetic control"),
+# ---- 1b  Method specifications (covariate set x candidate pool) ---------------
+# Each specification is run with BOTH algorithms (matching and synthetic control; panel c).
+# The number of pseudo-interventions available = 4 per pool in the candidate set.
+specs <- expand.grid(pool = c("I", "I-III", "I-IV"), covars = c("core", "tailored"),
                      stringsAsFactors = FALSE) %>%
-  as_tibble() %>% mutate(id = row_number())
+  as_tibble() %>% mutate(
+    id         = row_number(),
+    n_pseudo   = c(I = 4, `I-III` = 12, `I-IV` = 16)[pool],
+    covars_lab = ifelse(covars == "core", "Core", "Core + tailored"),
+    pool_lab   = c(I = "I only (core)", `I-III` = "I\u2013III", `I-IV` = "I\u2013IV (adds poor pool IV)")[pool],
+    pool_short = c(I = "I", `I-III` = "I\u2013III", `I-IV` = "I\u2013IV")[pool],
+    y = 7 - id)
+best_id <- 5                                     # core + tailored covariates, pools I-III
 
-tab <- specs %>% mutate(
-  covars_lab = ifelse(covars == "core", "Core", "Core + tailored"),
-  pool_lab   = ifelse(pool == "core", paste0("Core (", core_pool, ")"), "Extended (I–IV)"),
-  y = 9 - id)
-xc  <- c(id = 0.06, algo = 0.15, covars = 0.47, pool = 0.75)
+xc  <- c(id = 0.07, covars = 0.17, pool = 0.42, n = 0.93)
 txt <- pt2mm(6.5)
+note <- paste(strwrap(paste0(
+  "Core covariates: ", core_covars, ". Tailored covariates: ", tailored_covars,
+  ". Pool IV is poorly matched to the focal area. n, number of",
+  " pseudo-interventions per method. Every method is run with matching and with synthetic control."),
+  width = 88), collapse = "\n")
 
 p_tab <- ggplot() +
-  annotate("text", x = 0, y = c(11.2, 10.5), hjust = 0, size = txt, family = font_family,
-           label = c(paste0("Core covariates: ", core_covars),
-                     paste0("Tailored covariates: ", tailored_covars))) +
-  annotate("text", x = 1, y = c(11.2, 10.5), hjust = 1, size = txt, family = font_family,
-           label = c(paste0("Core pool: ", core_pool), "Extended pool: I–IV")) +
-  annotate("text", x = xc[["id"]],     y = 9.2, label = "Method ID", fontface = "bold",
-           size = txt, family = font_family) +
-  annotate("text", x = xc[["algo"]],   y = 9.2, label = "Algorithm", fontface = "bold",
-           hjust = 0, size = txt, family = font_family) +
-  annotate("text", x = xc[["covars"]], y = 9.2, label = "Covariates", fontface = "bold",
-           hjust = 0, size = txt, family = font_family) +
-  annotate("text", x = xc[["pool"]],   y = 9.2, label = "Pool", fontface = "bold",
-           hjust = 0, size = txt, family = font_family) +
-  geom_text(data = tab, aes(xc[["id"]],     y, label = id),         size = txt, family = font_family) +
-  geom_text(data = tab, aes(xc[["algo"]],   y, label = algo),       hjust = 0, size = txt, family = font_family) +
-  geom_text(data = tab, aes(xc[["covars"]], y, label = covars_lab), hjust = 0, size = txt, family = font_family) +
-  geom_text(data = tab, aes(xc[["pool"]],   y, label = pool_lab),   hjust = 0, size = txt, family = font_family) +
-  annotate("segment", x = 0, xend = 1, y = c(9.8, 8.5, 0.5), yend = c(9.8, 8.5, 0.5),
-           linewidth = c(0.5, 0.35, 0.5)) +
-  annotate("segment", x = 0, xend = 1, y = 4.5, yend = 4.5, linewidth = 0.3, colour = "grey35") +
-  annotate("segment", x = 0, xend = 1, y = c(7.5, 6.5, 5.5, 3.5, 2.5, 1.5),
-           yend = c(7.5, 6.5, 5.5, 3.5, 2.5, 1.5), linewidth = 0.2, colour = "grey75") +
-  annotate("text", x = 0, y = 0.0, hjust = 0, vjust = 1, size = pt2mm(5.5), lineheight = 1.1,
-           family = font_family, colour = "grey25",
-           label = paste0("All combinations of algorithm, covariate set and candidate pool are run.\n",
-                          "HDI, Human Development Index.")) +
-  coord_cartesian(xlim = c(0, 1), ylim = c(-1.6, 11.8), expand = FALSE, clip = "off") +
+  annotate("rect", xmin = 0, xmax = 1, ymin = 7 - best_id - 0.5, ymax = 7 - best_id + 0.5, fill = "grey90") +
+  annotate("text", x = xc[["id"]],     y = 7.2, label = "Method ID",  fontface = "bold", size = txt, family = font_family) +
+  annotate("text", x = xc[["covars"]], y = 7.2, label = "Covariates", fontface = "bold", hjust = 0, size = txt, family = font_family) +
+  annotate("text", x = xc[["pool"]],   y = 7.2, label = "Candidate pool", fontface = "bold", hjust = 0, size = txt, family = font_family) +
+  annotate("text", x = xc[["n"]],      y = 7.2, label = "n", fontface = "bold.italic", size = txt, family = font_family) +
+  geom_text(data = specs, aes(xc[["id"]],     y, label = id, fontface = ifelse(id == best_id, "bold", "plain")), size = txt, family = font_family) +
+  geom_text(data = specs, aes(xc[["covars"]], y, label = covars_lab, fontface = ifelse(id == best_id, "bold", "plain")), hjust = 0, size = txt, family = font_family) +
+  geom_text(data = specs, aes(xc[["pool"]],   y, label = pool_lab, fontface = ifelse(id == best_id, "bold", "plain")), hjust = 0, size = txt, family = font_family) +
+  geom_text(data = specs, aes(xc[["n"]],      y, label = n_pseudo, fontface = ifelse(id == best_id, "bold", "plain")), size = txt, family = font_family) +
+  annotate("segment", x = 0, xend = 1, y = c(7.7, 6.5, 0.5), yend = c(7.7, 6.5, 0.5), linewidth = c(0.5, 0.35, 0.5)) +
+  annotate("segment", x = 0, xend = 1, y = 3.5, yend = 3.5, linewidth = 0.3, colour = "grey35") +
+  annotate("segment", x = 0, xend = 1, y = c(5.5, 4.5, 2.5, 1.5), yend = c(5.5, 4.5, 2.5, 1.5),
+           linewidth = 0.2, colour = "grey75") +
+  annotate("text", x = 0, y = 0.1, hjust = 0, vjust = 1, size = pt2mm(5.5), lineheight = 1.1,
+           family = font_family, colour = "grey25", label = note) +
+  coord_cartesian(xlim = c(0, 1), ylim = c(-2.4, 7.9), expand = FALSE, clip = "off") +
   labs(tag = "b") + theme_canvas()
 
-# ---- 1c  Spread of pseudo-intervention estimates by method --------------------
-# ILLUSTRATIVE placeholder estimates (40 pseudo-interventions per method). Replace
-# `pseudo_est` with your real estimates: one row per pseudo-intervention with
-# columns `method` (1-8, matching the table) and `estimate` (the estimated effect).
-set.seed(11)
-spec_perf <- specs %>% mutate(
-  bias   = ifelse(algo == "Matching", 1.3, 0.9) * ifelse(covars == "tailored", 0.35, 1) *
-           ifelse(pool == "extended", 0.8, 1),
-  spread = ifelse(algo == "Matching", 0.8, 1.3) * ifelse(pool == "extended", 0.65, 1))
-# Method 4 (matching + tailored covariates + extended pool) is the well-performing
-# specification: estimates tightly clustered around the true effect of 0.
-best <- with(spec_perf, algo == "Matching" & covars == "tailored" & pool == "extended")
-spec_perf$bias[best]   <- 0.04
-spec_perf$spread[best] <- 0.22
-pseudo_est <- bind_rows(lapply(seq_len(nrow(spec_perf)), function(i)
-  tibble(method = spec_perf$id[i], estimate = rnorm(40, spec_perf$bias[i], spec_perf$spread[i]))))
+# ---- 1c  Spread of pseudo-intervention estimates by method and algorithm -------
+# SIMULATED placeholder estimates: one estimate per pseudo-intervention (n = 4, 12 or 16
+# per method, as in the table). Replace `pseudo_est` with your real estimates: one row per
+# pseudo-intervention with columns `method` (1-6, matching the table), `algo`
+# ("Matching" / "Synthetic control") and `estimate` (estimated effect; true effect = 0).
+#   - pool I only: few candidate controls and only 4 pseudo-interventions -> large spread
+#   - pools I-III: more candidates and more pseudo-interventions -> smaller spread
+#   - pools I-IV : pool IV is poorly matched -> spread and bias increase again
+#   - tailored covariates reduce bias; the best method is ID 5 (core + tailored, pools I-III)
+set.seed(2581)
+perf <- tribble(
+  ~method, ~algo,               ~bias, ~sd,
+  1, "Matching",                1.10,  1.30,
+  2, "Matching",                0.70,  0.75,
+  3, "Matching",                1.05,  1.25,
+  4, "Matching",                0.50,  1.00,
+  5, "Matching",                0.04,  0.22,
+  6, "Matching",                0.50,  0.70,
+  1, "Synthetic control",       1.00,  1.70,
+  2, "Synthetic control",       0.60,  1.00,
+  3, "Synthetic control",       0.95,  1.55,
+  4, "Synthetic control",       0.45,  1.25,
+  5, "Synthetic control",       0.10,  0.45,
+  6, "Synthetic control",       0.45,  1.00
+) %>% left_join(select(specs, method = id, n_pseudo), by = "method")
+pseudo_est <- bind_rows(lapply(seq_len(nrow(perf)), function(i)
+  tibble(method = perf$method[i], algo = perf$algo[i],
+         estimate = rnorm(perf$n_pseudo[i], perf$bias[i], perf$sd[i]))))
 
-blue <- pal[["counterfactual"]]
-p_box <- ggplot(pseudo_est, aes(factor(method), estimate)) +
-  annotate("rect", xmin = 0.5, xmax = 4.5, ymin = -Inf, ymax = Inf, fill = "grey95") +
+algo_col  <- c(Matching = pal[["counterfactual"]], `Synthetic control` = pal[["synthetic"]])
+algo_fill <- setNames(vapply(algo_col, lighten, character(1), k = 0.22), names(algo_col))
+est <- pseudo_est %>% mutate(id = factor(method, levels = 1:6),
+                             algo = factor(algo, levels = names(algo_col)))
+dg  <- position_dodge(width = 0.8)
+p_box <- ggplot(est, aes(id, estimate, colour = algo, fill = algo)) +
+  annotate("rect", xmin = 0.5, xmax = 3.5, ymin = -Inf, ymax = Inf, fill = "grey95") +
+  annotate("rect", xmin = best_id - 0.5, xmax = best_id + 0.5, ymin = -3.95, ymax = 4.05,
+           fill = NA, colour = "grey20", linewidth = 0.4) +
   geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.3, colour = "grey30") +
-  stat_boxplot(geom = "errorbar", width = 0.2, linewidth = 0.4, colour = blue) +
-  geom_boxplot(width = 0.55, linewidth = 0.4, fill = lighten(blue, 0.22), colour = blue,
-               outlier.size = 0.6, outlier.colour = blue) +
-  annotate("text", x = c(2.5, 6.5), y = 4.55, label = c("Matching", "Synthetic control"),
+  stat_boxplot(geom = "errorbar", width = 0.25, linewidth = 0.4, position = dg) +
+  geom_boxplot(width = 0.7, linewidth = 0.4, outlier.shape = NA, position = dg) +
+  geom_point(aes(shape = algo), size = 0.8, show.legend = TRUE,
+             position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.8, seed = 1)) +
+  annotate("text", x = c(2, 5), y = 4.55, label = c("Core covariates", "Core + tailored covariates"),
            fontface = "bold", size = pt2mm(6.5), family = font_family) +
-  annotate("text", x = 8.62, y = 0, hjust = 0, label = "True effect = 0", size = pt2mm(5.5),
-           lineheight = 0.9, colour = "grey25", family = font_family) +
-  scale_x_discrete(expand = expansion(add = 0.5)) +
-  scale_y_continuous(breaks = c(-3, 0, 3), labels = c("−", "0", "+")) +
+  annotate("text", x = best_id, y = -3.65, label = "Best", fontface = "bold", size = pt2mm(6),
+           family = font_family) +
+  annotate("text", x = 6.62, y = 0, hjust = 0, label = "True effect = 0", size = pt2mm(5.5),
+           colour = "grey25", family = font_family) +
+  scale_colour_manual(values = algo_col, name = NULL) +
+  scale_fill_manual(values = algo_fill, name = NULL) +
+  scale_shape_manual(values = c(Matching = 16, `Synthetic control` = 17), name = NULL) +
+  scale_x_discrete(labels = paste0(specs$id, "\n", specs$pool_short), expand = expansion(add = 0.5)) +
+  scale_y_continuous(breaks = c(-3, 0, 3), labels = c("\u2212", "0", "+")) +
   coord_cartesian(ylim = c(-4, 4.9), clip = "off") +
-  labs(x = "Method ID", y = "Estimated effect on pseudo-interventions", tag = "c") +
-  theme_fig() + theme(axis.text.y = element_text(size = 9),
-                      plot.margin = margin(1, 18, 2, 1, "mm"))
+  labs(x = "Method ID (candidate pool)", y = "Estimated effect on pseudo-interventions", tag = "c") +
+  theme_fig() +
+  theme(axis.text.y = element_text(size = 9), plot.margin = margin(1, 18, 2, 1, "mm"),
+        legend.position = "bottom", legend.key.size = grid::unit(3, "mm"),
+        legend.text = element_text(size = 6.5), legend.margin = margin(0, 0, 0, 0),
+        legend.box.margin = margin(-2, 0, 0, 0))
 
 # ---- Assemble Fig 1 ----------------------------------------------------------
-fig1_left <- (p_map / p_leg1) + plot_layout(heights = c(1, 0.14))
+fig1_left <- (p_map / p_leg1) + plot_layout(heights = c(1, 0.17))
 fig1_top  <- (fig1_left | p_tab) + plot_layout(widths = c(0.40, 0.60))
-fig1 <- (fig1_top / p_box) + plot_layout(heights = c(1, 0.62))
+fig1 <- (fig1_top / p_box) + plot_layout(heights = c(1, 0.66))
+
+save_fig(fig1, "fig1_pseudo_intervention_methods", height = 165)
+message("Fig 1 written to: ", normalizePath(out_dir))
 ```
 
 
@@ -517,20 +717,179 @@ fig2 <- p_land / p_leg2 / row1 / row2 +
 
 ```{r}
 # =============================================================================
+# Fig 3  Toy example: matching the whole landscape vs matching plot by plot
+# (sized and styled for Nature-family journals, e.g. Nature Sustainability)
+#
+# Output: vector PDF + 600 dpi PNG written to `out_dir`.
+# Packages: ggplot2, sf, dplyr, tibble, patchwork, scales  (ragg optional)
+#
+# Colour-blind-safe (Okabe-Ito) palette; colour is never the only cue (hatch
+# direction and the printed numbers carry the same information).
+# Everything is schematic: the numbers are placeholders read off the sketch.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(sf)
+  library(dplyr)
+  library(tibble)
+  library(patchwork)
+})
+
+# ---- 0. Global settings ------------------------------------------------------
+if (!exists("font_family")) font_family <- "Arial"   # or "Helvetica"
+if (!exists("out_dir"))     out_dir     <- "figures"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+w_double <- 183          # mm, Nature double-column width (single = 89 mm)
+base_pt  <- 7            # Nature: 5-7 pt text
+pt2mm    <- function(pt) pt / .pt   # geom_text() sizes are in mm
+
+# Shared colour-blind-safe palette (Okabe-Ito): each colour has ONE meaning
+pal <- c(
+  intervention   = "#D55E00",  # vermillion: focal / intervention area, observed outcome
+  protected      = "#009E73",  # bluish green: protected areas (PAs)
+  unprotected    = "#0072B2",  # blue: unprotected land (= its counterfactual, same colour)
+  counterfactual = "#0072B2",  # blue: counterfactual / matched control
+  buffer         = "#CC79A7",  # reddish purple: buffers (Fig 1)
+  access_10      = "#E69F00",  # orange: Fig 3 covariate class, access = 10
+  access_100     = "#6A4C93"   # violet: Fig 3 covariate class, access = 100
+)
+
+tint <- function(col, a) scales::alpha(col, a)
+lighten <- function(col, k = 0.25) {   # solid mix with white
+  m <- grDevices::col2rgb(col)
+  grDevices::rgb(m[1] * k + 255 * (1 - k), m[2] * k + 255 * (1 - k),
+                 m[3] * k + 255 * (1 - k), maxColorValue = 255)
+}
+
+# Theme for ordinary axes (arrow-tipped axes, no ticks, as in the sketches)
+theme_fig <- function() {
+  theme_classic(base_size = base_pt, base_family = font_family) +
+    theme(
+      axis.line   = element_line(linewidth = 0.35, colour = "black",
+                                 arrow = grid::arrow(length = grid::unit(1.6, "mm"),
+                                                     type = "closed")),
+      axis.ticks  = element_blank(),
+      axis.text   = element_text(colour = "black", size = 6.5),
+      axis.title  = element_text(size = base_pt),
+      plot.tag    = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+      plot.tag.position = "topleft",
+      plot.margin = margin(1, 4, 2, 1, "mm"),
+      legend.position = "none"
+    )
+}
+# Theme for free-drawn canvases (maps, tables, legends)
+theme_canvas <- function() {
+  theme_void(base_size = base_pt, base_family = font_family) +
+    theme(
+      plot.tag    = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+      plot.tag.position = "topleft",
+      plot.margin = margin(1, 4, 2, 1, "mm"),
+      legend.position = "none"
+    )
+}
+
+# ---- Helpers -----------------------------------------------------------------
+mk_poly <- function(xy) {                       # closed polygon from a matrix
+  xy <- as.matrix(xy)
+  st_sfc(st_polygon(list(rbind(xy, xy[1, ]))))
+}
+
+blob <- function(xy, n = 160) {                 # smooth closed shape through points
+  xy <- as.matrix(xy); k <- nrow(xy); t <- seq_len(k + 1)
+  sx <- stats::spline(t, c(xy[, 1], xy[1, 1]), n = n, method = "periodic")
+  sy <- stats::spline(t, c(xy[, 2], xy[1, 2]), n = n, method = "periodic")
+  ring <- cbind(sx$y, sy$y); ring[nrow(ring), ] <- ring[1, ]
+  st_make_valid(st_sfc(st_polygon(list(ring))))
+}
+
+blob_ellipse <- function(cx, cy, rx, ry, rot = 0, wobble = 0.15, k = 9, seed = 1) {
+  th <- seq(0, 2 * pi, length.out = k + 1)[-(k + 1)]
+  r  <- 1 + wobble * sin(seed * 12.9898 + seq_len(k) * 78.233)  # deterministic wobble
+  x  <- rx * r * cos(th); y <- ry * r * sin(th)
+  blob(cbind(cx + x * cos(rot) - y * sin(rot), cy + x * sin(rot) + y * cos(rot)))
+}
+
+# Natural-looking irregular patch: radius perturbed by many harmonics
+# (low harmonics = lobes and bays, high harmonics = ragged edge). Deterministic.
+rough_blob <- function(cx, cy, rx, ry, rot = 0, seed = 1, rough = 0.3, n = 400, k_max = 22) {
+  th  <- seq(0, 2 * pi, length.out = n + 1)[-(n + 1)]
+  k   <- 2:k_max
+  amp <- rough / k^1.15
+  ph  <- (sin(seed * 7.31 + k * 12.9898) * 43758.5453) %% (2 * pi)
+  r   <- 1 + vapply(th, function(t) sum(amp * sin(k * t + ph)), numeric(1))
+  x   <- rx * r * cos(th); y <- ry * r * sin(th)
+  xy  <- cbind(cx + x * cos(rot) - y * sin(rot), cy + x * sin(rot) + y * cos(rot))
+  st_make_valid(st_sfc(st_polygon(list(rbind(xy, xy[1, ])))))
+}
+
+# Hatch lines clipped to a polygon (sf-only replacement for ggpattern)
+hatch <- function(geom, spacing = 2, angle = 45) {
+  geom <- st_union(st_geometry(geom))
+  bb <- st_bbox(geom)
+  cx <- mean(bb[c("xmin", "xmax")]); cy <- mean(bb[c("ymin", "ymax")])
+  r  <- sqrt((bb["xmax"] - bb["xmin"])^2 + (bb["ymax"] - bb["ymin"])^2) / 2 + spacing
+  offs <- seq(-r, r, by = spacing)
+  ln <- lapply(offs, function(o) st_linestring(rbind(c(-r, o), c(r, o))))
+  a  <- -angle * pi / 180
+  R  <- matrix(c(cos(a), sin(a), -sin(a), cos(a)), 2, 2)
+  g  <- st_sfc(ln) * R + c(cx, cy)
+  out <- suppressWarnings(st_intersection(g, geom))
+  out <- out[!st_is_empty(out)]
+  out[st_geometry_type(out) %in% c("LINESTRING", "MULTILINESTRING")]   # drop stray points
+}
+
+# Hatch segments for axis-aligned rectangles (free-aspect canvases, Fig 3).
+# `df` needs xmin/xmax/ymin/ymax, `acc` (class) and `ang` (hatch angle per row).
+rect_hatch_df <- function(df, spacing = 0.16) {
+  bind_rows(lapply(seq_len(nrow(df)), function(i) {
+    p  <- mk_poly(rbind(c(df$xmin[i], df$ymin[i]), c(df$xmax[i], df$ymin[i]),
+                        c(df$xmax[i], df$ymax[i]), c(df$xmin[i], df$ymax[i])))
+    cc <- as.data.frame(st_coordinates(st_cast(hatch(p, spacing, df$ang[i]), "LINESTRING")))
+    cc %>% group_by(L1) %>%
+      summarise(x = first(X), y = first(Y), xend = last(X), yend = last(Y), .groups = "drop") %>%
+      mutate(acc = df$acc[i]) %>% select(-L1)
+  }))
+}
+
+# Small legend strip: one row per item (x, y, label, point style)
+legend_panel <- function(items, xlim, ylim, dx = 0.04) {
+  ggplot(items) +
+    geom_point(aes(x, y, shape = shape, fill = fill, colour = colour, size = size),
+               stroke = 0.4) +
+    geom_text(aes(x + dx, y, label = label), hjust = 0, size = pt2mm(6.5),
+              family = font_family) +
+    scale_shape_identity() + scale_fill_identity() +
+    scale_colour_identity() + scale_size_identity() +
+    coord_cartesian(xlim = xlim, ylim = ylim, expand = FALSE, clip = "off") +
+    theme_void(base_family = font_family) +
+    theme(plot.margin = margin(0, 4, 0, 4, "mm"))
+}
+
+save_fig <- function(p, name, width = w_double, height = 150) {
+  ggsave(file.path(out_dir, paste0(name, ".pdf")), p, width = width, height = height,
+         units = "mm", bg = "white", device = grDevices::cairo_pdf)
+  ggsave(file.path(out_dir, paste0(name, ".png")), p, width = width, height = height,
+         units = "mm", dpi = 600, bg = "white",
+         device = if (requireNamespace("ragg", quietly = TRUE)) ragg::agg_png else "png")
+  invisible(p)
+}
+
+
+# =============================================================================
 # FIGURE 3  Toy example: matching whole landscape vs within plots
 # =============================================================================
 
 # ---- Inputs (edit freely; everything below is computed from these) -----------
-# NB: with the sketch's numbers the pseudo-intervention / match-plot total is
-#     5*300 + 1*50 + 1*300 = 1,850 t yr-1 (pixels a, b, c). Bar heights and axis
+# NB: with the sketch's numbers the Match (plot) total (= the intervention's true
+#     emissions) is 5*300 + 1*50 + 1*300 = 1,850 t yr-1 (pixels a, b, c). Bar heights and axis
 #     ticks update automatically from the table below.
 stock <- c(`1` = 300, `2` = 50)          # carbon stock (t ha-1) per biome
 panels <- bind_rows(
   # panel   pixel  biome access  deforestation rate (ha yr-1 per pixel)
   tibble(panel = "int",    pixel = c("a", "b", "c", "d"), biome = c(1, 2, 1, 2),
          access = c(10, 10, 100, 100), rate = c(0, 0, 0, 0)),
-  tibble(panel = "pseudo", pixel = c("a", "b", "c", "d"), biome = c(1, 2, 1, 2),
-         access = c(10, 10, 100, 100), rate = c(5, 1, 1, 0)),
   tibble(panel = "whole",  pixel = c("a", "b", "c", "d"), biome = c(1, 2, 1, 2),
          access = c(10, 100, 10, 100), rate = c(5, 0, 5, 0)),   # matched on access only
   tibble(panel = "plot",   pixel = c("a", "b", "c", "d"), biome = c(1, 2, 1, 2),
@@ -540,8 +899,7 @@ panels <- bind_rows(
 
 acc_col <- c(`10` = pal[["access_10"]], `100` = pal[["access_100"]])
 acc_ang <- c(`10` = 45, `100` = -45)     # hatch direction also encodes the class
-titles  <- c(int = "Intervention", pseudo = "Pseudo-intervention",
-             whole = "Match (whole)", plot = "Match (plot)")
+titles  <- c(int = "Intervention", whole = "Match (whole)", plot = "Match (plot)")
 tot <- panels %>% group_by(panel) %>% summarise(total = sum(emis), .groups = "drop")
 tot <- setNames(tot$total, tot$panel)
 
@@ -549,12 +907,12 @@ tot <- setNames(tot$total, tot$panel)
 cgap  <- 0.28                           # gap between the two biome columns of a grid
 rgap  <- 0.08                           # gap between stacked pixels
 y_top <- 0.5                            # bottom edge of the top row of pixels
-x0 <- c(int = 0, pseudo = 3.02, whole = 6.04, plot = 9.08)       # left edge of each panel
-w_panel <- c(int = 2 + cgap, pseudo = 2 + cgap, whole = 2 + cgap, plot = 2.5)
+x0 <- c(int = 0, whole = 3.12, plot = 6.24)                      # left edge of each panel
+w_panel <- c(int = 2.5, whole = 2.5, plot = 2.5)
 
 tiles <- panels %>% mutate(
   is_left = pixel %in% c("a", "c"), is_top = pixel %in% c("a", "b"), is_plot = panel == "plot",
-  xmin = unname(x0[panel]) + ifelse(is_left, 0, ifelse(is_plot, 1.5, 1 + cgap)),
+  xmin = unname(x0[panel]) + ifelse(is_left, 0, 1.5),
   ymin = ifelse(is_top, y_top, ifelse(is_plot, y_top - 1.55, y_top - 1 - rgap)),
   xmax = xmin + 1, ymax = ymin + 1,
   ang  = unname(acc_ang[as.character(access)]))
@@ -571,12 +929,29 @@ cards <- tibble(panel = names(x0), xmin = unname(x0) - 0.22,
                 xmax = unname(x0) + unname(w_panel[names(x0)]) + 0.22,
                 title = unname(titles[names(x0)]))
 
-# Locator inset for Match (plot): the four plots sit in different places
-xp    <- x0[["plot"]]
-inset <- tibble(xmin = xp, xmax = xp + 2.5, ymin = 2.0, ymax = 2.78)
-loc   <- tibble(pixel = c("a", "b", "c", "d"),
-                x = xp + c(0.35, 1.65, 0.90, 2.05), y = c(2.34, 2.50, 2.14, 2.20)) %>%
-  left_join(filter(panels, panel == "plot") %>% select(pixel, acc), by = "pixel")
+# Locator insets (one per panel): where the four pixels (a-d) come from. The dotted line
+# splits each inset into biome 1 (left) and biome 2 (right).
+#   Intervention : the four pixels are one contiguous area (the project site)
+#   Match (whole): the four pixels are one contiguous area elsewhere (a matched landscape)
+#   Match (plot) : each pixel is matched separately, so they come from different places
+inset <- tibble(panel = names(x0), xmin = unname(x0), xmax = unname(x0) + 2.5, ymin = 1.92, ymax = 2.82)
+cx_i <- x0[["int"]] + 1.25; cx_w <- x0[["whole"]] + 1.25; cy_s <- 2.37    # centres of the two site squares
+loc <- bind_rows(
+  tibble(panel = "int",   pixel = c("a", "b", "c", "d"),
+         x = 1.25 + c(-0.26, 0.26, -0.26, 0.26),
+         y = cy_s + c(0.18, 0.18, -0.18, -0.18)),
+  tibble(panel = "whole", pixel = c("a", "b", "c", "d"),
+         x = 1.25 + c(-0.28, 0.22, -0.20, 0.27),
+         y = cy_s + c(0.12, 0.20, -0.20, -0.12)),
+  tibble(panel = "plot",  pixel = c("a", "b", "c", "d"),
+         x = c(0.35, 1.65, 0.90, 2.05), y = c(2.34, 2.50, 2.14, 2.20))) %>%
+  mutate(x = x + unname(x0[panel])) %>%
+  left_join(select(panels, panel, pixel, acc, biome), by = c("panel", "pixel")) %>%
+  mutate(lx = ifelse(biome == 1, x + 0.10, x - 0.10),        # labels sit towards the biome divider
+         lh = ifelse(biome == 1, 0, 1))
+half <- 0.40                                                   # half-side of the site squares
+site_int   <- tibble(xmin = cx_i - half, xmax = cx_i + half, ymin = cy_s - half, ymax = cy_s + half)
+site_whole <- tibble(xmin = cx_w - half, xmax = cx_w + half, ymin = cy_s - half, ymax = cy_s + half)
 
 # Legend swatches use the same drawing code
 sw <- tibble(acc = factor(c(10, 100)), xmin = c(-0.1, 1.2), xmax = xmin + 0.5,
@@ -590,15 +965,19 @@ p_top <- ggplot() +
             fill = "grey96", colour = "grey80", linewidth = 0.3) +
   geom_text(data = cards, aes((xmin + xmax) / 2, 3.0, label = title), fontface = "bold",
             size = pt2mm(8), family = font_family) +
-  # locator inset (Match (plot) only)
+  # locator insets (all panels)
   geom_rect(data = inset, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
             fill = "white", colour = "grey55", linewidth = 0.3) +
-  annotate("segment", x = xp + 1.25, xend = xp + 1.25, y = 2.0, yend = 2.78,
-           linetype = "dotted", linewidth = 0.4, colour = "grey25") +
-  annotate("text", x = xp + 0.06, y = 2.74, label = "Plot locations", hjust = 0, vjust = 1,
-           size = pt2mm(5.5), colour = "grey30", family = font_family) +
+  geom_segment(data = inset, aes(x = (xmin + xmax) / 2, xend = (xmin + xmax) / 2, y = ymin, yend = ymax),
+               linetype = "dotted", linewidth = 0.4, colour = "grey25") +
+  geom_text(data = inset, aes(xmin + 0.06, 2.78), label = "Plot locations", hjust = 0, vjust = 1,
+            size = pt2mm(5.5), colour = "grey30", family = font_family) +
+  geom_rect(data = site_int,   aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), fill = NA,
+            colour = pal[["intervention"]], linewidth = 0.5) +
+  geom_rect(data = site_whole, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), fill = NA,
+            colour = pal[["counterfactual"]], linewidth = 0.5) +
   geom_point(data = loc, aes(x, y, colour = acc), shape = 16, size = 2.6) +
-  geom_text(data = loc, aes(x + 0.12, y, label = pixel), hjust = 0, fontface = "italic",
+  geom_text(data = loc, aes(lx, y, label = pixel, hjust = lh), fontface = "italic",
             size = pt2mm(6), family = font_family) +
   # pixels
   geom_rect(data = tiles, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = acc),
@@ -618,7 +997,7 @@ p_top <- ggplot() +
   geom_text(data = bboxes, aes(x, ymax + 0.06, label = label), vjust = 0,
             size = pt2mm(6.5), family = font_family) +
   # ---- legend: three aligned blocks under a thin rule ----
-  annotate("segment", x = -0.22, xend = 11.8, y = -1.6, yend = -1.6,
+  annotate("segment", x = -0.22, xend = 9.0, y = -1.6, yend = -1.6,
            linewidth = 0.3, colour = "grey60") +
   #  block 1: access classes
   annotate("text", x = -0.1, y = y_hdr, label = "Access", hjust = 0, fontface = "bold",
@@ -631,29 +1010,28 @@ p_top <- ggplot() +
   annotate("text", x = c(0.55, 1.85), y = -2.4, label = c("10", "100"), hjust = 0,
            size = pt2mm(7), family = font_family) +
   #  block 2: carbon stock per biome
-  annotate("text", x = 3.6, y = y_hdr, hjust = 0, parse = TRUE, size = pt2mm(7),
+  annotate("text", x = 3.45, y = y_hdr, hjust = 0, parse = TRUE, size = pt2mm(7),
            family = font_family, label = 'bold(paste("Carbon stock (t ha"^-1, ")"))') +
-  annotate("text", x = 3.6, y = -2.4, hjust = 0, size = pt2mm(7), family = font_family,
+  annotate("text", x = 3.45, y = -2.4, hjust = 0, size = pt2mm(7), family = font_family,
            label = paste0("Biome 1 = ", stock[["1"]], "     Biome 2 = ", stock[["2"]])) +
   #  block 3: what the pixel annotations mean
-  annotate("text", x = 7.7, y = y_hdr, label = "Pixel annotations", hjust = 0,
+  annotate("text", x = 6.0, y = y_hdr, label = "Pixel annotations", hjust = 0,
            fontface = "bold", size = pt2mm(7), family = font_family) +
-  annotate("point", x = 7.85, y = -2.3, shape = 21, size = 5, fill = "white",
+  annotate("point", x = 6.15, y = -2.3, shape = 21, size = 5, fill = "white",
            colour = "grey30", stroke = 0.35) +
-  annotate("text", x = 7.85, y = -2.3, label = "n", fontface = "italic",
+  annotate("text", x = 6.15, y = -2.3, label = "n", fontface = "italic",
            size = pt2mm(7), family = font_family) +
-  annotate("text", x = 8.2, y = -2.3, hjust = 0, parse = TRUE, size = pt2mm(7),
+  annotate("text", x = 6.5, y = -2.3, hjust = 0, parse = TRUE, size = pt2mm(7),
            family = font_family, label = 'paste("deforestation rate (ha yr"^-1, ")")') +
-  annotate("text", x = 7.7, y = -2.8, hjust = 0, parse = TRUE, size = pt2mm(7),
+  annotate("text", x = 6.0, y = -2.8, hjust = 0, parse = TRUE, size = pt2mm(7),
            family = font_family, label = 'paste(italic("a"), "\\u2013", italic("d"), ": pixel ID")') +
   scale_fill_manual(values = tint(acc_col, 0.25)) +
   scale_colour_manual(values = acc_col) +
-  coord_cartesian(xlim = c(-0.3, 11.95), ylim = c(-3.1, 3.45), expand = FALSE) +
+  coord_cartesian(xlim = c(-0.3, 9.25), ylim = c(-3.1, 3.45), expand = FALSE) +
   labs(tag = "a") + theme_canvas()
 
 # ---- 3b  Emissions bars (stacked by pixel) -- deliberately compact -----------
-bar_x <- c(int = x0[["int"]] + w_panel[["int"]] / 2, pseudo = x0[["pseudo"]] + w_panel[["pseudo"]] / 2,
-           whole = x0[["whole"]] + w_panel[["whole"]] / 2, plot = x0[["plot"]] + 1.25)
+bar_x <- c(int = x0[["int"]] + 1.25, whole = x0[["whole"]] + 1.25, plot = x0[["plot"]] + 1.25)
 bw <- 1.5
 bars <- panels %>%
   mutate(x = unname(bar_x[panel]), ord = match(pixel, c("d", "c", "b", "a"))) %>%
@@ -664,7 +1042,7 @@ ymax_bar <- max(tot) * 1.1
 big      <- bars$emis >= 0.07 * max(tot)      # segments too thin to hold a label stay unlabelled
 
 p_bars <- ggplot(bars) +
-  geom_hline(yintercept = c(tot[["pseudo"]], tot[["whole"]]), linetype = "dashed",
+  geom_hline(yintercept = c(tot[["plot"]], tot[["whole"]]), linetype = "dashed",
              linewidth = 0.3, colour = "grey55") +
   geom_rect(aes(xmin = x - bw / 2, xmax = x + bw / 2, ymin = ybot, ymax = ytop, fill = acc),
             colour = "white", linewidth = 0.5) +
@@ -673,19 +1051,23 @@ p_bars <- ggplot(bars) +
   annotate("text", x = bar_x[["int"]], y = ymax_bar * 0.03, label = "0", vjust = 0,
            size = pt2mm(6.5), family = font_family) +
   scale_fill_manual(values = tint(acc_col, 0.6)) +
-  scale_x_continuous(limits = c(-0.3, 11.95), expand = c(0, 0), breaks = unname(bar_x),
-                     labels = c("Intervention", "Pseudo-\nintervention",
-                                "Match\n(whole)", "Match\n(plot)")) +
+  scale_x_continuous(limits = c(-0.3, 9.25), expand = c(0, 0), breaks = unname(bar_x),
+                     labels = c("Intervention", "Match\n(whole)", "Match\n(plot)")) +
   scale_y_continuous(limits = c(0, ymax_bar), expand = c(0, 0),
-                     breaks = c(0, tot[["pseudo"]], tot[["whole"]]), labels = scales::comma) +
+                     breaks = c(0, tot[["plot"]], tot[["whole"]]), labels = scales::comma) +
   labs(x = NULL, y = expression(paste("Emissions (t yr"^-1, ")")), tag = "b") +
   theme_fig() + theme(axis.text = element_text(size = 6, colour = "black"),
                       axis.title.y = element_text(size = 6.5),
                       axis.text.x = element_text(lineheight = 0.9))
 
 # ---- Assemble Fig 3: panel a dominates, bar chart is compact -----------------
-fig3 <- p_top / p_bars + plot_layout(heights = c(99, 42))
+fig3 <- p_top / p_bars + plot_layout(heights = c(126, 45))
 
+# =============================================================================
+# Save
+# =============================================================================
+save_fig(fig3, "fig3_matching_example", height = 172)
+message("Fig 3 written to: ", normalizePath(out_dir))
 ```
 
 
@@ -1059,5 +1441,232 @@ cat(sprintf("Categorical: map additionality %.1f ha vs true %.1f; corrected %.1f
             A_map, D_c - D_t, A_cor, A_ci[[1]], A_ci[[2]], par_hat[["k"]], k_true))
 cat(sprintf("Continuous: map additionality %.1f vs true %.1f; corrected %.1f (95%% CI %.1f-%.1f); slope b %.2f\n",
             A_map2, A_true2, A_cor2, A_ci2[[1]], A_ci2[[2]], coef(cal)[["map"]]))
+```
+
+```{r}
+# =============================================================================
+# Fig 5  How map errors affect estimates of avoided deforestation
+#        (control vs intervention; analytical expectations)
+#
+#   Landscapes and bookkeeping: outcome vs proxy deforestation in control and intervention
+#   (one random map pair + the table of expected values), with the corrected
+#   additionality (mapped difference divided by beta = p_f (p_d - q)).
+#
+# Everything follows intervention_inference.Rmd. Change the numbers in the
+# "PARAMETERS" block and re-run: every panel, table and annotation updates.
+#
+# Packages: ggplot2, dplyr, tibble, patchwork, scales  (ragg optional)
+# Output: vector PDF + 600 dpi PNG in `out_dir`, 183 mm wide.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(ggplot2); library(dplyr); library(tibble); library(patchwork)
+})
+
+# ---- PARAMETERS (edit these) ---------------------------------------------------
+total_area_ha           <- 1000    # size of each landscape (ha); REDD+-sized
+n                       <- 1000    # pixels per landscape (a 100 x 100 grid); 1 pixel = 1 ha when total_area_ha = n
+forest_cover_true       <- 0.8      # share of pixels that are forest at the start
+deforestation_rate_true <- 0.01     # share of that forest lost in the control area
+f_true_rate  <- 0.9                 # p_f : initial forest sensitivity
+nf_true_rate <- 0.9                 # p_nf: initial forest specificity
+d_true_rate  <- 0.9                 # p_d : loss-detection sensitivity (within mapped forest)
+nd_true_rate <- 0.99                # p_nd: loss-detection specificity (within mapped forest)
+intervention_reduction <- 0.5       # share of counterfactual loss the project prevents
+out_dir_default <- "figures"
+
+# ---- Settings and helpers (same look as Figs 1-4) --------------------------------
+if (!exists("font_family")) font_family <- "Arial"
+if (!exists("out_dir"))     out_dir     <- out_dir_default
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+w_double <- 183; base_pt <- 7
+pt2mm <- function(pt) pt / .pt
+lighten <- function(col, k = 0.25) {
+  m <- grDevices::col2rgb(col)
+  grDevices::rgb(m[1] * k + 255 * (1 - k), m[2] * k + 255 * (1 - k),
+                 m[3] * k + 255 * (1 - k), maxColorValue = 255)
+}
+theme_fig <- function() {
+  theme_classic(base_size = base_pt, base_family = font_family) +
+    theme(axis.line  = element_line(linewidth = 0.35, colour = "black",
+                                    arrow = grid::arrow(length = grid::unit(1.6, "mm"), type = "closed")),
+          axis.ticks = element_blank(),
+          axis.text  = element_text(colour = "black", size = 6.5),
+          axis.title = element_text(size = base_pt),
+          plot.title = element_text(face = "bold", size = 7.5, hjust = 0,
+                                    margin = margin(l = 6, b = 3, unit = "mm")),
+          plot.title.position = "plot",
+          plot.tag   = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+          plot.tag.position = "topleft",
+          plot.margin = margin(1, 4, 2, 1, "mm"), legend.position = "none")
+}
+theme_canvas <- function() {
+  theme_void(base_size = base_pt, base_family = font_family) +
+    theme(plot.tag = element_text(face = "bold", size = 9, hjust = 0, vjust = 1),
+          plot.tag.position = "topleft",
+          plot.margin = margin(1, 4, 2, 1, "mm"), legend.position = "none")
+}
+save_fig <- function(p, name, width = w_double, height = 120) {
+  ggsave(file.path(out_dir, paste0(name, ".pdf")), p, width = width, height = height,
+         units = "mm", bg = "white", device = grDevices::cairo_pdf)
+  ggsave(file.path(out_dir, paste0(name, ".png")), p, width = width, height = height,
+         units = "mm", dpi = 600, bg = "white",
+         device = if (requireNamespace("ragg", quietly = TRUE)) ragg::agg_png else "png")
+  invisible(p)
+}
+rs_ref <- "#222222"   # outcome
+rs_map <- "#56B4E9"   # proxy, uncorrected
+rs_cor <- "#E69F00"   # corrected
+txt5   <- pt2mm(5.5); txt6 <- pt2mm(6)
+minus  <- function(x) gsub("-", "\u2212", x)
+
+# =============================================================================
+# Analytical expectations (Rmd sections 5-6)
+# =============================================================================
+N <- n; Fa <- round(n * forest_cover_true)
+D_c <- round(Fa * deforestation_rate_true)
+avoided_true <- round(D_c * intervention_reduction)
+D_t <- D_c - avoided_true
+p_f <- f_true_rate; p_nf <- nf_true_rate; p_d <- d_true_rate; p_nd <- nd_true_rate
+q <- 1 - p_nd
+
+area_parts <- function(D) {                       # expected pixels for a true loss of D
+  tp  <- D * p_f * p_d
+  fpf <- (Fa - D) * p_f * q
+  fpn <- (N - Fa) * (1 - p_nf) * q
+  c(tp = tp, fpf = fpf, fpn = fpn, mapped = tp + fpf + fpn)
+}
+ec <- area_parts(D_c); et <- area_parts(D_t)
+M          <- Fa * p_f + (N - Fa) * (1 - p_nf)       # expected mapped initial forest
+beta       <- p_f * (p_d - q)
+avoided_map <- ec[["mapped"]] - et[["mapped"]]
+stopifnot(isTRUE(all.equal(avoided_map, beta * avoided_true)))
+mean_loss <- function(loss, fp = q) p_f * p_d * loss + fp * (M - p_f * loss)
+
+# =============================================================================
+# Landscapes (a 40 x 25 grid; each tile is `ha` hectares) + bookkeeping table
+# =============================================================================
+ha <- total_area_ha / n                          # hectares per pixel
+nx <- round(sqrt(n)); ny <- ceiling(n / nx)
+sc <- 40 / nx                                    # canvas units per pixel (each landscape is 40 units wide)
+gridp <- expand.grid(x = 1:nx, y = 1:ny)[seq_len(n), ]
+
+draw_pair <- function(seed) {                    # one random control / intervention map pair
+  set.seed(seed)
+  # same non-forest block in both areas (ragged left edge) -> forest frontier on its right
+  nf <- order(gridp$x + rnorm(n, 0, 0.022 * nx))[seq_len(N - Fa)]
+  is_forest <- !(seq_len(n) %in% nf)
+  fx   <- tapply(gridp$x[!is_forest], gridp$y[!is_forest], max)       # frontier column in each row
+  d_fr <- abs(gridp$x - as.numeric(fx[as.character(gridp$y)]))          # distance to the frontier (pixels)
+  pick_loss <- function(k, nseed) {                                    # deforestation sits at the frontier
+    f_idx <- which(is_forest & d_fr <= 0.15 * nx)
+    seeds <- gridp[sample(f_idx[d_fr[f_idx] <= 0.04 * nx], nseed), ]
+    d <- sapply(f_idx, function(i) min(sqrt((gridp$x[i] - seeds$x)^2 + (gridp$y[i] - seeds$y)^2))) +
+         0.8 * d_fr[f_idx] + runif(length(f_idx), 0, 0.03 * nx)
+    f_idx[order(d)[seq_len(k)]]
+  }
+  classify <- function(loss_idx) {
+    true_loss <- seq_len(n) %in% loss_idx
+    mapped_f  <- ifelse(is_forest, runif(n) < p_f, runif(n) < 1 - p_nf)
+    hit       <- true_loss & mapped_f & runif(n) < p_d                 # detected deforestation
+    elig      <- which(!true_loss & mapped_f)                          # pixels that could be false alarms
+    n_fa      <- rbinom(1, length(elig), q)                            # number of false alarms (same expectation)
+    fa_idx    <- elig[sample.int(length(elig), n_fa, prob = exp(-d_fr[elig] / (0.05 * nx)))]  # near the frontier
+    flag      <- hit; flag[fa_idx] <- TRUE
+    cls <- ifelse(hit, "hit",
+           ifelse(true_loss, "missed",
+           ifelse(flag, "false",
+           ifelse(is_forest, "stable", "nonforest"))))
+    list(cls = cls, true = sum(true_loss), mapped = sum(flag), hits = sum(hit))
+  }
+  list(c = classify(pick_loss(D_c, 3)), p = classify(pick_loss(D_t, 2)))
+}
+# Show a realisation close to the expectation: of 300 random draws, the one whose detected and
+# false-alarm counts are closest to the expected values. Any other seed is equally valid.
+dev_of <- function(pr) sum((c(pr$c$mapped, pr$p$mapped, pr$c$hits, pr$p$hits) -
+                            c(ec[["mapped"]], et[["mapped"]], ec[["tp"]], et[["tp"]]))^2)
+seeds <- 1:300; devs <- vapply(seeds, function(s) dev_of(draw_pair(s)), numeric(1))
+seed_ok <- seeds[which.min(devs)]; pr <- draw_pair(seed_ok)
+
+x_c <- 37; x_i <- x_c + 40 + 4                    # x offsets of the Control / Intervention rasters
+ctr <- c(x_c, x_i) + 20.2                # raster centres (table columns line up under these)
+rast <- bind_rows(mutate(gridp, cls = pr$c$cls, x = x_c + sc * x, y = sc * y),
+                  mutate(gridp, cls = pr$p$cls, x = x_i + sc * x, y = sc * y)) %>%
+  mutate(cls = factor(cls, levels = c("stable", "nonforest", "hit", "missed", "false")))
+cls_fill <- c(stable = "grey93", nonforest = "grey76", hit = rs_ref, missed = "grey93", false = rs_map)
+cls_col  <- c(stable = "grey93", nonforest = "grey76", hit = rs_ref, missed = rs_ref,  false = rs_map)
+leg <- tibble(cls = factor(c("stable", "nonforest", "hit", "missed", "false"), levels = levels(rast$cls)),
+              label = c("Stable forest", "Non-forest", "Deforestation, detected",
+                        "Deforestation, undetected", "False alarm"),
+              y = c(36, 29, 22, 15, 8))
+
+fh  <- function(px, d = 1) formatC(px * ha, format = "f", digits = d, big.mark = ",")   # pixels -> ha text
+pc  <- function(x) sprintf("%.2f%%", 100 * x)
+tb <- tribble(
+  ~y,   ~lab,                        ~c,                                                       ~i,                                                       ~sty,
+  -3,   "Outcome",                   "",                                                       "",                                                       "sub",
+  -6,   "Initial forest (ha)",       fh(Fa, 0),                                                fh(Fa, 0),                                                "row",
+  -9,   "Deforestation (ha, rate)",  paste0(fh(D_c, 0), " (", pc(D_c / Fa), ")"),              paste0(fh(D_t, 0), " (", pc(D_t / Fa), ")"),              "row",
+  -12,  "Proxy (expected)",          "",                                                       "",                                                       "sub",
+  -15,  "Initial forest (ha)",       fh(M, 0),                                                 fh(M, 0),                                                 "row",
+  -18,  "Deforestation (ha, rate)",  paste0(fh(ec[["mapped"]]), " (", pc(ec[["mapped"]] / M), ")"),
+                                     paste0(fh(et[["mapped"]]), " (", pc(et[["mapped"]] / M), ")"),                                                      "row",
+  -21,  "   correctly detected",     fh(ec[["tp"]]),                                           fh(et[["tp"]]),                                           "row",
+  -24,  "   false alarms",           fh(ec[["fpf"]] + ec[["fpn"]]),                            fh(et[["fpf"]] + et[["fpn"]]),                            "row"
+)
+add <- tribble(
+  ~y,   ~lab,                           ~val,                         ~sty,
+  -27,  "Additionality (ha)",           "",                           "sub",
+  -30,  "Outcome",                      fh(avoided_true),             "row",
+  -33,  "Proxy, uncorrected",           fh(avoided_map),              "row",
+  -36,  "Proxy, corrected (\u00F7 \u03B2)", fh(avoided_map / beta),   "bold"
+)
+mid <- mean(ctr)
+inp <- tribble(
+  ~y,   ~lab,
+  -42,  sprintf('p[f] == "detected forest" / ("detected forest" + "undetected forest") ~~ "= %.2f"', p_f),
+  -45,  sprintf('p[d] == "detected deforestation" / ("detected deforestation" + "undetected deforestation") ~~ "= %.2f"', p_d),
+  -48,  sprintf('q == 1 - "stable forest (correct)" / ("stable forest (correct)" + "false alarms") ~~ "= %.2f"', q),
+  -51,  sprintf('beta == p[f]*(p[d] - q) ~~ "= %.2f"', beta)
+)
+rules <- c(-1.5, -10.5, -25.5, -37.5)
+
+g_a <- ggplot() +
+  geom_tile(data = filter(rast, cls != "missed"), aes(x, y, fill = cls, colour = cls), width = sc, height = sc, linewidth = 0.1) +
+  geom_tile(data = filter(rast, cls == "missed"), aes(x, y, fill = cls, colour = cls), width = sc, height = sc, linewidth = 0.25) +
+  geom_tile(data = leg, aes(x = 2, y = y, fill = cls, colour = cls), width = 2.2, height = 2.2, linewidth = 0.3) +
+  geom_text(data = leg, aes(x = 4.2, y = y, label = label), hjust = 0, size = txt6, family = font_family) +
+  annotate("text", x = ctr, y = 40 + 3.5, label = c("Control", "Intervention"), fontface = "bold",
+           size = pt2mm(7.5), family = font_family) +
+  scale_fill_manual(values = cls_fill) + scale_colour_manual(values = cls_col) +
+  # table: row names on the left, values centred under each landscape
+  annotate("segment", x = 0, xend = x_i + 41.5, y = rules, yend = rules, linewidth = 0.25, colour = "grey70") +
+  geom_text(data = filter(tb, sty == "sub"), aes(0.5, y, label = lab), hjust = 0, fontface = "bold.italic",
+            size = txt6, family = font_family) +
+  geom_text(data = filter(tb, sty == "row"), aes(0.5, y, label = lab), hjust = 0, size = txt6, family = font_family) +
+  geom_text(data = filter(tb, sty == "row"), aes(ctr[1], y, label = c), size = txt6, family = font_family) +
+  geom_text(data = filter(tb, sty == "row"), aes(ctr[2], y, label = i), size = txt6, family = font_family) +
+  geom_text(data = filter(add, sty == "sub"), aes(0.5, y, label = lab), hjust = 0, fontface = "bold.italic",
+            size = txt6, family = font_family) +
+  geom_text(data = filter(add, sty != "sub"), aes(0.5, y, label = lab, fontface = ifelse(sty == "bold", "bold", "plain")),
+            hjust = 0, size = txt6, family = font_family) +
+  geom_text(data = filter(add, sty != "sub"), aes(mid, y, label = val, fontface = ifelse(sty == "bold", "bold", "plain")),
+            size = txt6, family = font_family) +
+  # what is needed for the correction
+  annotate("text", x = 0.5, y = -39.5, hjust = 0, fontface = "bold.italic", size = txt6, family = font_family,
+           label = "Correction: error rates estimated from a reference sample of the proxy") +
+  geom_text(data = inp, aes(0.5, y, label = lab), hjust = 0, parse = TRUE, size = txt6, family = font_family) +
+  coord_fixed(xlim = c(0, x_i + 40 + 2), ylim = c(-52, 46), expand = FALSE) +
+  labs(tag = "a") + theme_canvas()
+
+# =============================================================================
+# Save
+# =============================================================================
+fig5 <- g_a
+save_fig(fig5, "fig5_map_error_additionality", height = 148)
+
+message("Fig 5 written to: ", normalizePath(out_dir))
+cat(sprintf("Expected deforestation proxy: control %.1f ha, intervention %.1f ha; proxy additionality %.2f ha vs outcome %.0f ha (beta = %.3f; example realisation seed %s)\n",
+            ec[["mapped"]] * ha, et[["mapped"]] * ha, avoided_map * ha, avoided_true * ha, beta, seed_ok))
 ```
 
